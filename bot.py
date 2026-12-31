@@ -1,6 +1,7 @@
 import os
 import asyncio
 import logging
+import html
 import requests
 from bs4 import BeautifulSoup
 from aiohttp import web
@@ -12,29 +13,31 @@ from deep_translator import GoogleTranslator
 # تنظیمات لاگ
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-CHANNEL_ID = os.getenv("CHANNEL_ID")
+BOT_TOKEN = (os.getenv("BOT_TOKEN") or "").strip()
+CHANNEL_ID = (os.getenv("CHANNEL_ID") or "").strip()
 PORT = int(os.getenv("PORT", 8080))
 
 bot = Bot(token=BOT_TOKEN)
-translator = GoogleTranslator(source='auto', target='fa')
+translator = GoogleTranslator(source='en', target='fa')
 
 def translate_to_fa(text: str) -> str:
-    """ترجمه متن به فارسی"""
+    """ترجمه متن به فارسی با مدیریت خطا"""
     if not text:
         return ""
     try:
-        return translator.translate(text[:400])
+        # پاکسازی و ارسال بخش اصلی متن
+        clean_text = text.strip()[:250]
+        res = translator.translate(clean_text)
+        return res if res else text
     except Exception as e:
-        logging.warning(f"Translation error: {e}")
+        logging.warning(f"Translation warning: {e}")
         return text
 
 seen_news_titles = set()
 
 async def send_crypto_prices():
-    """ارسال قیمت ۵ رمز ارز برتر بازار (ساعتی)"""
+    """ارسال قیمت ۵ رمزارز برتر بازار"""
     try:
-        # استفاده از API پایدار بایننس برای جلوگیری از خطای 429
         symbols = [
             ("BTCUSDT", "بیت‌کوین", "BTC"),
             ("ETHUSDT", "اتریوم", "ETH"),
@@ -44,7 +47,7 @@ async def send_crypto_prices():
         ]
         
         headers = {"User-Agent": "Mozilla/5.0"}
-        msg = "📊 **قیمت لحظه‌ای ۵ رمزارز برتر بازار**\n\n"
+        msg = "📊 <b>قیمت لحظه‌ای ۵ رمزارز برتر بازار</b>\n\n"
         
         for idx, (sym, name, ticker) in enumerate(symbols, 1):
             url = f"https://api.binance.com/api/v3/ticker/24hr?symbol={sym}"
@@ -56,22 +59,22 @@ async def send_crypto_prices():
                 icon = "🟢" if change_24h >= 0 else "🔴"
                 sign = "+" if change_24h >= 0 else ""
                 
-                msg += f"{idx}. **{name} ({ticker})**\n"
-                msg += f"   💵 قیمت: `${price:,.2f}`\n"
-                msg += f"   📈 تغییر ۲۴ ساعته: {icon} `{sign}{change_24h:.2f}%`\n\n"
+                msg += f"<b>{idx}. {name} ({ticker})</b>\n"
+                msg += f"   💵 قیمت: <code>${price:,.2f}</code>\n"
+                msg += f"   📈 تغییر ۲۴ ساعته: {icon} <code>{sign}{change_24h:.2f}%</code>\n\n"
             await asyncio.sleep(0.3)
 
-        msg += "⏰ _بروزرسانی خودکار هر ۱ ساعت_\n"
-        msg += f"🆔 {CHANNEL_ID}"
+        msg += "⏰ <i>بروزرسانی خودکار هر ۱ ساعت</i>\n"
+        msg += f"🆔 {html.escape(CHANNEL_ID)}"
 
-        await bot.send_message(chat_id=CHANNEL_ID, text=msg, parse_mode=ParseMode.MARKDOWN)
-        logging.info("Prices sent successfully.")
+        await bot.send_message(chat_id=CHANNEL_ID, text=msg, parse_mode=ParseMode.HTML)
+        logging.info("Prices sent successfully to channel.")
 
     except Exception as e:
         logging.error(f"Failed to send prices: {e}")
 
 async def send_crypto_news():
-    """ارسال خلاصه فارسی ۵ خبر مهم بدون لینک (ساعتی)"""
+    """ارسال خلاصه فارسی ۵ خبر مهم بدون لینک"""
     global seen_news_titles
     try:
         feed_url = "https://cointelegraph.com/rss"
@@ -82,7 +85,6 @@ async def send_crypto_news():
             logging.error(f"Error fetching news RSS: {response.status_code}")
             return
 
-        # استفاده از html.parser پیش‌فرض پایتون به جای xml
         soup = BeautifulSoup(response.content, "html.parser")
         items = soup.find_all("item")
 
@@ -93,40 +95,46 @@ async def send_crypto_news():
             
             if title_en and title_en not in seen_news_titles:
                 desc_tag = item.find("description")
-                description_en = ""
+                desc_en = ""
                 if desc_tag:
                     desc_soup = BeautifulSoup(desc_tag.get_text(), "html.parser")
-                    description_en = desc_soup.get_text().strip()
+                    desc_en = desc_soup.get_text().strip()
                 
-                new_items.append((title_en, description_en))
+                new_items.append((title_en, desc_en))
                 seen_news_titles.add(title_en)
                 if len(new_items) == 5:
                     break
 
         if not new_items:
-            logging.info("No new news to broadcast.")
+            logging.info("No new news found.")
             return
 
-        msg = "📰 **۵ خبر مهم بازار کریپتو (خلاصه فارسی)**\n\n"
+        msg = "📰 <b>۵ خبر مهم بازار کریپتو (خلاصه فارسی)</b>\n\n"
         
         for idx, (title_en, desc_en) in enumerate(new_items, 1):
             title_fa = translate_to_fa(title_en)
-            desc_fa = translate_to_fa(desc_en) if desc_en else ""
+            await asyncio.sleep(1)  # وقفه جهت جلوگیری از بلاک شدن توسط گوگل
             
-            msg += f"🔹 **{idx}. {title_fa}**\n"
-            if desc_fa:
-                msg += f"▫️ {desc_fa}\n"
+            desc_fa = translate_to_fa(desc_en[:180]) if desc_en else ""
+            await asyncio.sleep(1)
+
+            clean_title = html.escape(title_fa)
+            clean_desc = html.escape(desc_fa)
+
+            msg += f"🔹 <b>{idx}. {clean_title}</b>\n"
+            if clean_desc:
+                msg += f"▫️ {clean_desc}\n"
             msg += "\n" + "—"*15 + "\n\n"
 
-        msg += f"🆔 {CHANNEL_ID}"
+        msg += f"🆔 {html.escape(CHANNEL_ID)}"
 
-        await bot.send_message(chat_id=CHANNEL_ID, text=msg, parse_mode=ParseMode.MARKDOWN)
-        logging.info("News sent successfully.")
+        await bot.send_message(chat_id=CHANNEL_ID, text=msg, parse_mode=ParseMode.HTML)
+        logging.info("News sent successfully to channel.")
 
     except Exception as e:
         logging.error(f"Failed to send news: {e}")
 
-# وب‌سرور سبک برای تأیید پورت در رندر
+# وب‌سرور سبک برای تأیید پورت رندر
 async def health_check(request):
     return web.Response(text="Bot is running!")
 
@@ -137,24 +145,22 @@ async def start_web_server():
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-    logging.info(f"Web server started on port {PORT}")
+    logging.info(f"Web server active on port {PORT}")
 
 async def main():
-    # ۱. استارت وب‌سرور جهت تایید رندر
     await start_web_server()
 
-    # ۲. زمان‌بندی ارسال‌ها هر ۱ ساعت
+    # ارسال اولیه فوراً پس از استارت
+    await send_crypto_prices()
+    await send_crypto_news()
+
+    # زمان‌بندی منظم هر ۱ ساعت
     scheduler = AsyncIOScheduler()
     scheduler.add_job(send_crypto_prices, 'interval', hours=1)
     scheduler.add_job(send_crypto_news, 'interval', hours=1)
     scheduler.start()
-    logging.info("Scheduler started.")
+    logging.info("Scheduler running.")
 
-    # ۳. ارسال اولین پیام‌ها بلافاصله پس از اجرا
-    await send_crypto_prices()
-    await send_crypto_news()
-
-    # فعال نگه داشتن دائمی برنامه
     while True:
         await asyncio.sleep(3600)
 
