@@ -1,143 +1,147 @@
 import os
-import time
+import asyncio
 import logging
 import requests
-import feedparser
+from bs4 import BeautifulSoup
 from telegram import Bot
 from telegram.constants import ParseMode
-import asyncio
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from deep_translator import GoogleTranslator
 
-# لاگ‌ها
-logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
-logger = logging.getLogger(__name__)
+# تنظیمات لاگ
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
-# دریافت تنظیمات از متغیرهای محیطی
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-CHANNEL_ID = os.getenv("CHANNEL_ID", "@bit_hamrah")
-
-if not BOT_TOKEN:
-    raise ValueError("توکن ربات تلگرام (BOT_TOKEN) تنظیم نشده است!")
+CHANNEL_ID = os.getenv("CHANNEL_ID")
 
 bot = Bot(token=BOT_TOKEN)
-sent_news_links = set()
+translator = GoogleTranslator(source='auto', target='fa')
 
-def get_top_5_crypto():
-    """دریافت ۵ ارز برتر بر اساس ارزش بازار از کوین‌گکو"""
-    url = "https://api.coingecko.com/api/v3/coins/markets"
-    params = {
-        "vs_currency": "usd",
-        "order": "market_cap_desc",
-        "per_page": 5,
-        "page": 1,
-        "sparkline": "false",
-        "price_change_percentage": "24h"
-    }
-    headers = {"User-Agent": "Mozilla/5.0"}
+def translate_to_fa(text: str) -> str:
+    """ترجمه متن به فارسی"""
+    if not text:
+        return ""
     try:
-        response = requests.get(url, params=params, headers=headers, timeout=15)
-        if response.status_code == 200:
-            return response.json()
+        return translator.translate(text[:400])
     except Exception as e:
-        logger.error(f"خطا در دریافت قیمت: {e}")
-    return None
+        logging.warning(f"Translation error: {e}")
+        return text
 
-def format_price_message(coins):
-    msg = "📊 <b>۵ ارز برتر بازار (ارزش بازار)</b>\n"
-    msg += f"⏱ به‌روزرسانی: {time.strftime('%H:%M')}\n\n"
-    
-    for i, coin in enumerate(coins, 1):
-        name = coin.get("name", "")
-        symbol = coin.get("symbol", "").upper()
-        price = coin.get("current_price", 0)
-        change_24h = coin.get("price_change_percentage_24h") or 0
-        market_cap = coin.get("market_cap", 0)
-        
-        emoji_change = "🟢" if change_24h >= 0 else "🔴"
-        
-        msg += f"{i}. <b>{name} ({symbol})</b>\n"
-        msg += f"   💰 قیمت: ${price:,.2f}\n"
-        msg += f"   {emoji_change} تغییر ۲۴ ساعت: {change_24h:+.2f}%\n"
-        msg += f"   📦 مارکت‌کپ: ${market_cap:,.0f}\n\n"
-        
-    msg += f"🆔 {CHANNEL_ID}"
-    return msg
+# حافظه برای جلوگیری از ارسال خبرهای تکراری
+seen_news_titles = set()
 
-def get_latest_news():
-    """دریافت جدیدترین اخبار رمزارز از فیدهای معتبر"""
-    feeds = [
-        "https://cointelegraph.com/rss",
-        "https://www.coindesk.com/arc/outboundfeeds/rss/"
-    ]
-    news_items = []
-    for feed_url in feeds:
-        try:
-            feed = feedparser.parse(feed_url)
-            for entry in feed.entries[:5]:
-                link = entry.get("link", "")
-                title = entry.get("title", "")
-                if link and link not in sent_news_links:
-                    news_items.append({"title": title, "link": link})
-        except Exception as e:
-            logger.error(f"خطا در فید {feed_url}: {e}")
+async def send_crypto_prices():
+    """ارسال قیمت ۵ رمز ارز برتر بازار (هر یک ساعت یک‌بار)"""
+    try:
+        url = "https://api.coingecko.com/api/v3/coins/markets"
+        params = {
+            "vs_currency": "usd",
+            "order": "market_cap_desc",
+            "per_page": 5,
+            "page": 1,
+            "sparkline": False
+        }
+        headers = {"User-Agent": "Mozilla/5.0"}
+        response = requests.get(url, params=params, headers=headers, timeout=12)
+        
+        if response.status_code != 200:
+            logging.error(f"Error fetching prices: {response.status_code}")
+            return
+
+        coins = response.json()
+        
+        msg = "📊 **قیمت لحظه‌ای ۵ رمزارز برتر بازار**\n\n"
+        for i, coin in enumerate(coins, 1):
+            name = coin.get("name", "")
+            symbol = coin.get("symbol", "").upper()
+            price = coin.get("current_price", 0)
+            change_24h = coin.get("price_change_percentage_24h", 0) or 0
             
-    return news_items[:5]
+            icon = "🟢" if change_24h >= 0 else "🔴"
+            sign = "+" if change_24h >= 0 else ""
+            
+            msg += f"{i}. **{name} ({symbol})**\n"
+            msg += f"   💵 قیمت: `${price:,.2f}`\n"
+            msg += f"   📈 تغییر ۲۴ ساعته: {icon} `{sign}{change_24h:.2f}%`\n\n"
 
-async def send_prices_job():
-    coins = get_top_5_crypto()
-    if coins:
-        text = format_price_message(coins)
-        try:
-            await bot.send_message(chat_id=CHANNEL_ID, text=text, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
-            logger.info("قیمت‌ها با موفقیت در کانال ارسال شد.")
-        except Exception as e:
-            logger.error(f"خطا در ارسال به کانال: {e}")
+        msg += "⏰ _بروزرسانی خودکار هر ۱ ساعت_\n"
+        msg += f"🆔 {CHANNEL_ID}"
 
-async def send_news_job():
-    global sent_news_links
-    news_list = get_latest_news()
-    if not news_list:
-        return
-        
-    msg = "📰 <b>مهم‌ترین اخبار اخیر بازار رمزارز</b>\n\n"
-    for i, item in enumerate(news_list, 1):
-        msg += f"{i}. <a href='{item['link']}'>{item['title']}</a>\n\n"
-        sent_news_links.add(item['link'])
-        
-    msg += f"🆔 {CHANNEL_ID}"
-    
-    # محدود نگه‌داشتن حافظه کش لینک‌ها
-    if len(sent_news_links) > 200:
-        sent_news_links = set(list(sent_news_links)[-100:])
-        
-    try:
-        await bot.send_message(chat_id=CHANNEL_ID, text=msg, parse_mode=ParseMode.HTML, disable_web_page_preview=False)
-        logger.info("اخبار با موفقیت در کانال ارسال شد.")
+        await bot.send_message(chat_id=CHANNEL_ID, text=msg, parse_mode=ParseMode.MARKDOWN)
+        logging.info("Prices sent successfully.")
+
     except Exception as e:
-        logger.error(f"خطا در ارسال خبرها: {e}")
+        logging.error(f"Failed to send prices: {e}")
+
+async def send_crypto_news():
+    """ارسال خلاصه فارسی ۵ خبر مهم بدون لینک (هر یک ساعت یک‌بار)"""
+    global seen_news_titles
+    try:
+        feed_url = "https://cointelegraph.com/rss"
+        headers = {"User-Agent": "Mozilla/5.0"}
+        response = requests.get(feed_url, headers=headers, timeout=12)
+        
+        if response.status_code != 200:
+            logging.error(f"Error fetching news RSS: {response.status_code}")
+            return
+
+        soup = BeautifulSoup(response.content, features="xml")
+        items = soup.find_all("item")
+
+        new_items = []
+        for item in items:
+            title_en = item.title.text.strip() if item.title else ""
+            if title_en and title_en not in seen_news_titles:
+                description_en = ""
+                if item.description:
+                    desc_soup = BeautifulSoup(item.description.text, "html.parser")
+                    description_en = desc_soup.get_text().strip()
+                
+                new_items.append((title_en, description_en))
+                seen_news_titles.add(title_en)
+                if len(new_items) == 5:
+                    break
+
+        if not new_items:
+            logging.info("No new news to broadcast.")
+            return
+
+        msg = "📰 **۵ خبر مهم بازار کریپتو (خلاصه فارسی)**\n\n"
+        
+        for idx, (title_en, desc_en) in enumerate(new_items, 1):
+            title_fa = translate_to_fa(title_en)
+            desc_fa = translate_to_fa(desc_en) if desc_en else ""
+            
+            msg += f"🔹 **{idx}. {title_fa}**\n"
+            if desc_fa:
+                msg += f"▫️ {desc_fa}\n"
+            msg += "\n" + "—"*15 + "\n\n"
+
+        msg += f"🆔 {CHANNEL_ID}"
+
+        await bot.send_message(chat_id=CHANNEL_ID, text=msg, parse_mode=ParseMode.MARKDOWN)
+        logging.info("News sent successfully.")
+
+    except Exception as e:
+        logging.error(f"Failed to send news: {e}")
 
 async def main():
-    logger.info("ربات شروع به کار کرد...")
-    # یک بار در ابتدا ارسال کن
-    await send_prices_job()
+    scheduler = AsyncIOScheduler()
     
-    last_news_time = 0
-    price_interval = 5 * 60      # هر ۵ دقیقه
-    news_interval = 60 * 60      # هر یک ساعت
+    # اجرای هر دو کار هر ۱ ساعت یک‌بار
+    scheduler.add_job(send_crypto_prices, 'interval', hours=1)
+    scheduler.add_job(send_crypto_news, 'interval', hours=1)
+    
+    scheduler.start()
+    logging.info("Scheduler started.")
 
+    # تست و ارسال اولیه بلافاصله پس از روشن شدن ربات
+    await send_crypto_prices()
+    await send_crypto_news()
+
+    # زنده نگه‌داشتن برنامه
     while True:
-        try:
-            await send_prices_job()
-            
-            # اگر ۱ ساعت گذشته بود اخبار هم بفرست
-            now = time.time()
-            if now - last_news_time >= news_interval:
-                await send_news_job()
-                last_news_time = now
-                
-        except Exception as e:
-            logger.error(f"خطای کلی در حلقه اصلی: {e}")
-            
-        await asyncio.sleep(price_interval)
+        await asyncio.sleep(3600)
 
 if __name__ == "__main__":
     asyncio.run(main())
