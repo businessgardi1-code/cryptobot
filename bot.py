@@ -34,36 +34,32 @@ seen_news_titles = set()
 async def send_crypto_prices():
     """ارسال قیمت ۵ رمز ارز برتر بازار (ساعتی)"""
     try:
-        url = "https://api.coingecko.com/api/v3/coins/markets"
-        params = {
-            "vs_currency": "usd",
-            "order": "market_cap_desc",
-            "per_page": 5,
-            "page": 1,
-            "sparkline": False
-        }
+        # استفاده از API پایدار بایننس برای جلوگیری از خطای 429
+        symbols = [
+            ("BTCUSDT", "بیت‌کوین", "BTC"),
+            ("ETHUSDT", "اتریوم", "ETH"),
+            ("BNBUSDT", "بایننس کوین", "BNB"),
+            ("SOLUSDT", "سولانا", "SOL"),
+            ("XRPUSDT", "ریپل", "XRP")
+        ]
+        
         headers = {"User-Agent": "Mozilla/5.0"}
-        response = requests.get(url, params=params, headers=headers, timeout=12)
-        
-        if response.status_code != 200:
-            logging.error(f"Error fetching prices: {response.status_code}")
-            return
-
-        coins = response.json()
-        
         msg = "📊 **قیمت لحظه‌ای ۵ رمزارز برتر بازار**\n\n"
-        for i, coin in enumerate(coins, 1):
-            name = coin.get("name", "")
-            symbol = coin.get("symbol", "").upper()
-            price = coin.get("current_price", 0)
-            change_24h = coin.get("price_change_percentage_24h", 0) or 0
-            
-            icon = "🟢" if change_24h >= 0 else "🔴"
-            sign = "+" if change_24h >= 0 else ""
-            
-            msg += f"{i}. **{name} ({symbol})**\n"
-            msg += f"   💵 قیمت: `${price:,.2f}`\n"
-            msg += f"   📈 تغییر ۲۴ ساعته: {icon} `{sign}{change_24h:.2f}%`\n\n"
+        
+        for idx, (sym, name, ticker) in enumerate(symbols, 1):
+            url = f"https://api.binance.com/api/v3/ticker/24hr?symbol={sym}"
+            res = requests.get(url, headers=headers, timeout=10)
+            if res.status_code == 200:
+                data = res.json()
+                price = float(data.get("lastPrice", 0))
+                change_24h = float(data.get("priceChangePercent", 0))
+                icon = "🟢" if change_24h >= 0 else "🔴"
+                sign = "+" if change_24h >= 0 else ""
+                
+                msg += f"{idx}. **{name} ({ticker})**\n"
+                msg += f"   💵 قیمت: `${price:,.2f}`\n"
+                msg += f"   📈 تغییر ۲۴ ساعته: {icon} `{sign}{change_24h:.2f}%`\n\n"
+            await asyncio.sleep(0.3)
 
         msg += "⏰ _بروزرسانی خودکار هر ۱ ساعت_\n"
         msg += f"🆔 {CHANNEL_ID}"
@@ -86,16 +82,20 @@ async def send_crypto_news():
             logging.error(f"Error fetching news RSS: {response.status_code}")
             return
 
-        soup = BeautifulSoup(response.content, features="xml")
+        # استفاده از html.parser پیش‌فرض پایتون به جای xml
+        soup = BeautifulSoup(response.content, "html.parser")
         items = soup.find_all("item")
 
         new_items = []
         for item in items:
-            title_en = item.title.text.strip() if item.title else ""
+            title_tag = item.find("title")
+            title_en = title_tag.get_text().strip() if title_tag else ""
+            
             if title_en and title_en not in seen_news_titles:
+                desc_tag = item.find("description")
                 description_en = ""
-                if item.description:
-                    desc_soup = BeautifulSoup(item.description.text, "html.parser")
+                if desc_tag:
+                    desc_soup = BeautifulSoup(desc_tag.get_text(), "html.parser")
                     description_en = desc_soup.get_text().strip()
                 
                 new_items.append((title_en, description_en))
@@ -126,7 +126,7 @@ async def send_crypto_news():
     except Exception as e:
         logging.error(f"Failed to send news: {e}")
 
-# وب‌سرور سبک برای پاس کردن تست پورت رندر
+# وب‌سرور سبک برای تأیید پورت در رندر
 async def health_check(request):
     return web.Response(text="Bot is running!")
 
@@ -140,7 +140,7 @@ async def start_web_server():
     logging.info(f"Web server started on port {PORT}")
 
 async def main():
-    # ۱. استارت وب‌سرور جهت رفع خطای رندر
+    # ۱. استارت وب‌سرور جهت تایید رندر
     await start_web_server()
 
     # ۲. زمان‌بندی ارسال‌ها هر ۱ ساعت
@@ -150,11 +150,11 @@ async def main():
     scheduler.start()
     logging.info("Scheduler started.")
 
-    # ۳. ارسال اولیه بلافاصله پس از شروع
+    # ۳. ارسال اولین پیام‌ها بلافاصله پس از اجرا
     await send_crypto_prices()
     await send_crypto_news()
 
-    # فعال نگه داشتن حلقه اصلی
+    # فعال نگه داشتن دائمی برنامه
     while True:
         await asyncio.sleep(3600)
 
