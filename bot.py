@@ -3,6 +3,7 @@ import asyncio
 import logging
 import requests
 from bs4 import BeautifulSoup
+from aiohttp import web
 from telegram import Bot
 from telegram.constants import ParseMode
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -13,6 +14,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 CHANNEL_ID = os.getenv("CHANNEL_ID")
+PORT = int(os.getenv("PORT", 8080))
 
 bot = Bot(token=BOT_TOKEN)
 translator = GoogleTranslator(source='auto', target='fa')
@@ -27,11 +29,10 @@ def translate_to_fa(text: str) -> str:
         logging.warning(f"Translation error: {e}")
         return text
 
-# حافظه برای جلوگیری از ارسال خبرهای تکراری
 seen_news_titles = set()
 
 async def send_crypto_prices():
-    """ارسال قیمت ۵ رمز ارز برتر بازار (هر یک ساعت یک‌بار)"""
+    """ارسال قیمت ۵ رمز ارز برتر بازار (ساعتی)"""
     try:
         url = "https://api.coingecko.com/api/v3/coins/markets"
         params = {
@@ -74,7 +75,7 @@ async def send_crypto_prices():
         logging.error(f"Failed to send prices: {e}")
 
 async def send_crypto_news():
-    """ارسال خلاصه فارسی ۵ خبر مهم بدون لینک (هر یک ساعت یک‌بار)"""
+    """ارسال خلاصه فارسی ۵ خبر مهم بدون لینک (ساعتی)"""
     global seen_news_titles
     try:
         feed_url = "https://cointelegraph.com/rss"
@@ -125,21 +126,35 @@ async def send_crypto_news():
     except Exception as e:
         logging.error(f"Failed to send news: {e}")
 
+# وب‌سرور سبک برای پاس کردن تست پورت رندر
+async def health_check(request):
+    return web.Response(text="Bot is running!")
+
+async def start_web_server():
+    app = web.Application()
+    app.router.add_get("/", health_check)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+    logging.info(f"Web server started on port {PORT}")
+
 async def main():
+    # ۱. استارت وب‌سرور جهت رفع خطای رندر
+    await start_web_server()
+
+    # ۲. زمان‌بندی ارسال‌ها هر ۱ ساعت
     scheduler = AsyncIOScheduler()
-    
-    # اجرای هر دو کار هر ۱ ساعت یک‌بار
     scheduler.add_job(send_crypto_prices, 'interval', hours=1)
     scheduler.add_job(send_crypto_news, 'interval', hours=1)
-    
     scheduler.start()
     logging.info("Scheduler started.")
 
-    # تست و ارسال اولیه بلافاصله پس از روشن شدن ربات
+    # ۳. ارسال اولیه بلافاصله پس از شروع
     await send_crypto_prices()
     await send_crypto_news()
 
-    # زنده نگه‌داشتن برنامه
+    # فعال نگه داشتن حلقه اصلی
     while True:
         await asyncio.sleep(3600)
 
