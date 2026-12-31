@@ -1,6 +1,5 @@
 import asyncio
 import html
-import json
 import logging
 import os
 import re
@@ -13,15 +12,13 @@ from deep_translator import GoogleTranslator
 from telegram import Bot
 from telegram.constants import ParseMode
 
-
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(levelname)s - %(message)s"
 )
 logger = logging.getLogger(__name__)
 
-# این مقادیر را در بخش Environment سایت Render تنظیم کنید؛
-# توکن را داخل این فایل یا گیت‌هاب ننویسید.
+# متغیرها از بخش Environment سایت Render خوانده می‌شوند
 BOT_TOKEN = (os.getenv("BOT_TOKEN") or "").strip()
 CHANNEL_ID = (os.getenv("CHANNEL_ID") or "").strip()
 PORT = int(os.getenv("PORT", "10000"))
@@ -30,8 +27,6 @@ last_sent_news_id = None
 
 
 class TextOnlyParser(HTMLParser):
-    """تبدیل متن HTML خبر به متن ساده."""
-
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.parts = []
@@ -40,8 +35,8 @@ class TextOnlyParser(HTMLParser):
         self.parts.append(data)
 
 
-def clean_news_text(raw_text):
-    """حذف HTML، فاصله‌های اضافه و لینک‌های احتمالی از متن خبر."""
+def clean_news_text(raw_text: str) -> str:
+    """پاکسازی تگ‌های HTML و فاصله‌های اضافی"""
     parser = TextOnlyParser()
     parser.feed(html.unescape(raw_text or ""))
     text = " ".join(parser.parts)
@@ -49,294 +44,172 @@ def clean_news_text(raw_text):
     return re.sub(r"\s+", " ", text).strip()
 
 
-async def get_json(url, params=None):
-    """گرفتن پاسخ JSON از یک نشانی اینترنتی."""
-    timeout = ClientTimeout(total=25)
-    headers = {"User-Agent": "CryptoNewsBot/1.0"}
-
+async def get_json(url: str, params=None):
+    """دریافت داده‌های JSON با تایم‌اوت مناسب"""
+    timeout = ClientTimeout(total=20)
+    headers = {"User-Agent": "CryptoReporter/1.0"}
     async with ClientSession(timeout=timeout, headers=headers) as session:
         async with session.get(url, params=params) as response:
             if response.status != 200:
                 body = await response.text()
-                raise RuntimeError(
-                    f"HTTP {response.status} from {url}: {body[:200]}"
-                )
+                raise RuntimeError(f"HTTP {response.status} from {url}: {body[:150]}")
             return await response.json(content_type=None)
 
 
-async def get_text(url):
-    """گرفتن پاسخ متنی از یک نشانی اینترنتی."""
-    timeout = ClientTimeout(total=25)
-    headers = {"User-Agent": "Mozilla/5.0 CryptoNewsBot/1.0"}
-
+async def get_text(url: str):
+    """دریافت محتوای RSS"""
+    timeout = ClientTimeout(total=20)
+    headers = {"User-Agent": "Mozilla/5.0 CryptoReporter/1.0"}
     async with ClientSession(timeout=timeout, headers=headers) as session:
         async with session.get(url) as response:
             if response.status != 200:
                 body = await response.text()
-                raise RuntimeError(
-                    f"HTTP {response.status} from RSS: {body[:200]}"
-                )
+                raise RuntimeError(f"HTTP {response.status} from RSS: {body[:150]}")
             return await response.text()
 
 
-def format_price(value):
-    """نمایش قیمت با تعداد رقم اعشار مناسب."""
-    value = float(value or 0)
-    if value >= 1000:
-        return f"{value:,.2f}"
-    if value >= 1:
-        return f"{value:,.4f}"
-    return f"{value:,.6f}"
-
-
-async def get_binance_fallback_prices():
-    """
-    منبع جایگزین قیمت‌ها.
-    این فهرست رمزارزهای منتخب است و الزاماً رتبه‌بندی لحظه‌ای ارزش بازار نیست.
-    """
-    symbols = ["BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT"]
-    names = {
-        "BTCUSDT": ("بیت‌کوین", "BTC"),
-        "ETHUSDT": ("اتریوم", "ETH"),
-        "BNBUSDT": ("بایننس‌کوین", "BNB"),
-        "SOLUSDT": ("سولانا", "SOL"),
-        "XRPUSDT": ("ریپل", "XRP"),
-    }
-
+async def get_btc_price_binance():
+    """دریافت بدون دردسر و بدون نیاز به API Key قیمت بیت‌کوین از بایننس"""
     data = await get_json(
         "https://data-api.binance.vision/api/v3/ticker/24hr",
-        params={"symbols": json.dumps(symbols)}
+        params={"symbol": "BTCUSDT"}
     )
-
-    if not isinstance(data, list):
-        raise RuntimeError("Unexpected response from Binance")
-
-    results = []
-    for row in data:
-        symbol = row.get("symbol", "")
-        if symbol not in names:
-            continue
-
-        name, ticker = names[symbol]
-        results.append({
-            "name": name,
-            "symbol": ticker,
-            "price": float(row.get("lastPrice", 0)),
-            "change": float(row.get("priceChangePercent", 0)),
-        })
-
-    if not results:
-        raise RuntimeError("No price data returned by Binance")
-
-    return results
+    price = float(data.get("lastPrice", 0))
+    change = float(data.get("priceChangePercent", 0))
+    return price, change
 
 
-async def get_top_market_cap_prices():
-    """دریافت ۵ رمزارز اول بر اساس ارزش بازار؛ در صورت خطا تلاش با منبع جایگزین."""
-    try:
-        data = await get_json(
-            "https://api.coingecko.com/api/v3/coins/markets",
-            params={
-                "vs_currency": "usd",
-                "order": "market_cap_desc",
-                "per_page": 5,
-                "page": 1,
-                "sparkline": "false",
-            }
-        )
-
-        if not isinstance(data, list) or not data:
-            raise RuntimeError("CoinGecko returned no coin data")
-
-        results = []
-        for coin in data:
-            results.append({
-                "name": coin.get("name", "نامشخص"),
-                "symbol": (coin.get("symbol") or "").upper(),
-                "price": float(coin.get("current_price") or 0),
-                "change": float(
-                    coin.get("price_change_percentage_24h") or 0
-                ),
-            })
-
-        return results, True
-
-    except Exception as exc:
-        logger.warning("CoinGecko unavailable; trying Binance fallback: %s", exc)
-        results = await get_binance_fallback_prices()
-        return results, False
-
-
-async def send_crypto_prices(bot):
-    """ارسال قیمت رمزارزها هر ساعت."""
-    try:
-        if not CHANNEL_ID:
-            logger.error("CHANNEL_ID is empty; check Render Environment.")
-            return
-
-        coins, is_market_cap_ranking = await get_top_market_cap_prices()
-
-        if is_market_cap_ranking:
-            title = "📊 <b>۵ رمزارز برتر بر اساس ارزش بازار</b>"
-            note = ""
-        else:
-            title = "📊 <b>قیمت ۵ رمزارز منتخب</b>"
-            note = (
-                "\n<i>رتبه‌بندی ارزش بازار فعلاً در دسترس نیست؛ "
-                "قیمت‌ها از منبع جایگزین گرفته شده‌اند.</i>\n"
-            )
-
-        message = title + "\n\n"
-
-        for index, coin in enumerate(coins[:5], start=1):
-            name = html.escape(str(coin["name"]))
-            symbol = html.escape(str(coin["symbol"]))
-            price = format_price(coin["price"])
-            change = float(coin["change"])
-            icon = "🟢" if change >= 0 else "🔴"
-            sign = "+" if change >= 0 else ""
-
-            message += (
-                f"<b>{index}. {name} ({symbol})</b>\n"
-                f"💵 قیمت: <code>${price}</code>\n"
-                f"📈 تغییر ۲۴ ساعته: {icon} "
-                f"<code>{sign}{change:.2f}%</code>\n\n"
-            )
-
-        message += note
-        message += "⏰ <i>به‌روزرسانی قیمت‌ها هر ساعت</i>"
-
-        await bot.send_message(
-            chat_id=CHANNEL_ID,
-            text=message,
-            parse_mode=ParseMode.HTML
-        )
-        logger.info("Price message sent successfully.")
-
-    except Exception:
-        logger.exception("Failed to send crypto prices.")
-
-
-def local_tag(tag):
-    """نام تگ XML را بدون پیشوند namespace برمی‌گرداند."""
+def local_tag(tag: str) -> str:
     return tag.split("}")[-1].lower()
 
 
-def get_child_text(parent, wanted_name):
-    """پیدا کردن متن یکی از تگ‌های فرزند XML."""
+def get_child_text(parent, wanted_name: str) -> str:
     for child in parent:
         if local_tag(child.tag) == wanted_name:
             return "".join(child.itertext()).strip()
     return ""
 
 
-async def translate_to_persian(text):
-    """ترجمهٔ یک متن کوتاه با یک درخواست."""
-    def translate_sync():
+async def translate_to_persian(text: str) -> str:
+    """ترجمه متن در ترد جداگانه جهت جلوگیری از بلاک شدن بات"""
+    def _translate():
         translator = GoogleTranslator(source="auto", target="fa")
         return translator.translate(text)
 
-    return await asyncio.to_thread(translate_sync)
+    return await asyncio.to_thread(_translate)
 
 
-async def send_latest_crypto_news(bot):
-    """بررسی آخرین خبر کوین‌تلگراف و ارسال آن؛ هر خبر فقط یک‌بار."""
+async def fetch_latest_news():
+    """دریافت آخرین خبر از فید RSS کوین‌تلگراف"""
+    global last_sent_news_id
+
+    rss_text = await get_text("https://cointelegraph.com/rss")
+    root = ET.fromstring(rss_text)
+
+    item = None
+    for element in root.iter():
+        if local_tag(element.tag) == "item":
+            item = element
+            break
+
+    if item is None:
+        return None
+
+    title = clean_news_text(get_child_text(item, "title"))
+    description = clean_news_text(get_child_text(item, "description"))[:220]
+    guid = get_child_text(item, "guid")
+    link = get_child_text(item, "link")
+
+    news_id = guid or link or title
+    if not title or not news_id:
+        return None
+
+    is_new = (news_id != last_sent_news_id)
+
+    # ترجمه یک‌مرحله‌ای عنوان و خلاصه
+    to_translate = f"عنوان: {title}"
+    if description:
+        to_translate += f"\nخلاصه: {description}"
+
+    try:
+        translated = await translate_to_persian(to_translate[:500])
+    except Exception as e:
+        logger.warning(f"Translation failed: {e}")
+        translated = f"عنوان: {title}\nخلاصه: {description}"
+
+    return {
+        "id": news_id,
+        "is_new": is_new,
+        "text": translated.strip()
+    }
+
+
+async def send_combined_report(bot: Bot):
+    """ارسال قیمت بیت‌کوین و خبر در قالب یک پیام جامع هر نیم ساعت"""
     global last_sent_news_id
 
     try:
         if not CHANNEL_ID:
-            logger.error("CHANNEL_ID is empty; check Render Environment.")
+            logger.error("CHANNEL_ID is empty!")
             return
 
-        rss_text = await get_text("https://cointelegraph.com/rss")
-        root = ET.fromstring(rss_text)
+        # ۱. دریافت قیمت بیت‌کوین
+        btc_price, btc_change = await get_btc_price_binance()
+        icon = "🟢" if btc_change >= 0 else "🔴"
+        sign = "+" if btc_change >= 0 else ""
 
-        item = None
-        for element in root.iter():
-            if local_tag(element.tag) == "item":
-                item = element
-                break
-
-        if item is None:
-            logger.warning("No news item found in Cointelegraph RSS.")
-            return
-
-        title = get_child_text(item, "title")
-        description = get_child_text(item, "description")
-        guid = get_child_text(item, "guid")
-        link = get_child_text(item, "link")
-
-        news_id = guid or link or title
-        if not title or not news_id:
-            logger.warning("The latest news has no title or ID.")
-            return
-
-        if news_id == last_sent_news_id:
-            logger.info("Latest news was already sent; skipping.")
-            return
-
-        description = clean_news_text(description)[:350]
-        title = clean_news_text(title)
-
-        text_to_translate = f"عنوان: {title}"
-        if description:
-            text_to_translate += f"\nخلاصه: {description}"
-
+        # ۲. دریافت خبر
+        news_info = None
         try:
-            # عنوان و خلاصه در یک درخواست ترجمه می‌شوند.
-            translated_text = await translate_to_persian(
-                text_to_translate[:700]
-            )
-            if not translated_text:
-                raise RuntimeError("Translator returned empty text.")
+            news_info = await fetch_latest_news()
+        except Exception as e:
+            logger.warning(f"Failed to fetch news: {e}")
 
-            message = (
-                "📰 آخرین خبر کوین‌تلگراف\n\n"
-                f"{translated_text.strip()}\n\n"
-                "⏰ بررسی خودکار هر ۳۰ دقیقه"
-            )
+        # ۳. ساخت متن پیام
+        message = (
+            "🪙 <b>وضعیت لحظه‌ای بیت‌کوین (BTC)</b>\n\n"
+            f"💵 قیمت: <code>${btc_price:,.2f}</code>\n"
+            f"📈 تغییرات ۲۴ ساعته: {icon} <code>{sign}{btc_change:.2f}%</code>\n"
+            "───────────────\n"
+        )
 
-        except Exception as translation_error:
-            # اگر مترجم محدود شده باشد، ارسال خبر متوقف نمی‌شود.
-            logger.warning(
-                "Translation unavailable; sending original text: %s",
-                translation_error
+        if news_info and news_info.get("text"):
+            message += (
+                "📰 <b>آخرین خبر منتخب:</b>\n"
+                f"{html.escape(news_info['text'])}\n\n"
             )
-            message = (
-                "📰 آخرین خبر کوین‌تلگراف\n\n"
-                "ترجمهٔ خودکار فعلاً در دسترس نیست؛ متن اصلی خبر:\n\n"
-                f"{title}\n\n"
-                f"{description}\n\n"
-                "⏰ بررسی خودکار هر ۳۰ دقیقه"
-            )
+            # ذخیره شناسه آخرین خبر ارسال‌شده
+            last_sent_news_id = news_info["id"]
+        else:
+            message += "📰 <i>خبر جدیدی در این لحظه یافت نشد.</i>\n\n"
 
-        # عمداً بدون Markdown و HTML ارسال می‌شود تا کاراکترهای خبر خطا نسازند.
-        await bot.send_message(chat_id=CHANNEL_ID, text=message)
+        message += "⏰ <i>به‌روزرسانی خودکار هر ۳۰ دقیقه</i>"
 
-        # خبر فقط پس از ارسال موفق، ثبت می‌شود تا در نوبت بعد تکرار نشود.
-        last_sent_news_id = news_id
-        logger.info("Latest news sent successfully.")
+        # ارسال به کانال تلگرام
+        await bot.send_message(
+            chat_id=CHANNEL_ID,
+            text=message,
+            parse_mode=ParseMode.HTML
+        )
+        logger.info("Combined report sent successfully.")
 
     except Exception:
-        logger.exception("Failed to fetch or send latest crypto news.")
+        logger.exception("Error sending combined report.")
 
 
 async def health_check(request):
-    """مسیر ساده برای باز ماندن پورت Web Service در Render."""
-    return web.Response(text="Crypto bot is running.")
+    """پاسخ به پورت رندر جهت زنده نگه داشتن وب‌سرویس"""
+    return web.Response(text="Bot is running OK.")
 
 
 async def start_web_server():
     app = web.Application()
     app.router.add_get("/", health_check)
-
     runner = web.AppRunner(app)
     await runner.setup()
-
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-
-    logger.info("Web server started on port %s.", PORT)
+    logger.info(f"Web server started on port {PORT}")
     return runner
 
 
@@ -345,46 +218,28 @@ async def main():
     scheduler = None
 
     try:
-        if not BOT_TOKEN:
-            raise RuntimeError(
-                "BOT_TOKEN is missing. Add it in Render Environment."
-            )
-
-        if not CHANNEL_ID:
-            raise RuntimeError(
-                "CHANNEL_ID is missing. Add it in Render Environment."
-            )
+        if not BOT_TOKEN or not CHANNEL_ID:
+            raise RuntimeError("BOT_TOKEN or CHANNEL_ID is not configured in Render Environment.")
 
         async with Bot(token=BOT_TOKEN) as bot:
-            # ارسال اولیه بعد از بالا آمدن سرویس
-            await send_crypto_prices(bot)
-            await send_latest_crypto_news(bot)
+            # ارسال یک بار بلافاصله پس از اجرا شدن
+            await send_combined_report(bot)
 
-            # اجرای دوره‌ای
+            # تنظیم زمان‌بندی: اجرا هر ۳۰ دقیقه یک‌بار
             scheduler = AsyncIOScheduler()
             scheduler.add_job(
-                send_crypto_prices,
-                "interval",
-                args=[bot],
-                hours=1,
-                id="crypto_prices",
-                max_instances=1,
-                coalesce=True,
-                misfire_grace_time=300,
-            )
-            scheduler.add_job(
-                send_latest_crypto_news,
+                send_combined_report,
                 "interval",
                 args=[bot],
                 minutes=30,
-                id="latest_crypto_news",
+                id="crypto_combined_job",
                 max_instances=1,
                 coalesce=True,
-                misfire_grace_time=300,
+                misfire_grace_time=300
             )
             scheduler.start()
+            logger.info("Scheduler started successfully for every 30 minutes.")
 
-            logger.info("Scheduler started.")
             await asyncio.Event().wait()
 
     finally:
