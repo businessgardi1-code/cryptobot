@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 # متغیرهای محیطی
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
+ARZDIGITAL_API_KEY = os.getenv("ARZDIGITAL_API_KEY", "").strip() # حتما در Render ست شود
 PORT = int(os.getenv("PORT", "10000"))
 
 last_sent_news_id = None
@@ -46,6 +47,7 @@ async def get_json(url: str, params=None, headers=None):
         async with session.get(url, params=params) as response:
             if response.status == 200:
                 return await response.json(content_type=None)
+            logger.warning(f"Error {response.status} for {url}")
             return None
 
 async def get_market_data():
@@ -59,39 +61,39 @@ async def get_market_data():
             for item in binance_data:
                 market_info[item["symbol"]] = {
                     "price": float(item["lastPrice"]),
-                    "change": float(item["priceChangePercent"]),
-                    "high": float(item["highPrice"]), "low": float(item["lowPrice"])
+                    "change": float(item["priceChangePercent"])
                 }
     except Exception as e: 
-        logger.warning(f"خطا در دریافت بایننس: {e}")
+        logger.warning(f"Binance Fetch Error: {e}")
 
-    # 2. دریافت قیمت طلا و سکه از ارزدیجیتال (ArzDigital API)
-    try:
-        arz_url = "https://api.arzdigital.com/v1/prices"
-        arz_params = {"slugs": "emami-gold,azadi-gold-half"}
-        # هدر اختیاری اگر نیاز به امنیت یا کلید خاصی داشته باشد (می‌توانید خالی بگذارید)
-        arz_data = await get_json(arz_url, params=arz_params)
-        
-        if arz_data:
-            # بررسی ساختارهای مختلف احتمالی پاسخ JSON
-            items_list = []
-            if isinstance(arz_data, list):
-                items_list = arz_data
-            elif isinstance(arz_data, dict):
-                items_list = arz_data.get("data", arz_data.get("prices", []))
-                if not items_list and "slug" in arz_data:
-                    items_list = [arz_data]
-
-            for item in items_list:
-                slug = item.get("slug")
-                price = item.get("price")
-                if slug and price is not None:
-                    try:
-                        market_info[slug] = {"price": float(price)}
-                    except ValueError:
-                        pass
-    except Exception as e: 
-        logger.warning(f"خطا در دریافت قیمت از ارزدیجیتال: {e}")
+    # 2. دریافت قیمت از ارزدیجیتال (طبق ساختار تصویری که فرستادید)
+    if ARZDIGITAL_API_KEY:
+        try:
+            url = "https://api.arzdigital.com/v1/prices"
+            params = {"slugs": "emami-gold,azadi-gold-half,united-states-dollar"}
+            headers = {"X-API-Key": ARZDIGITAL_API_KEY}
+            
+            res = await get_json(url, params=params, headers=headers)
+            
+            # طبق مستندات: پاسخ در فیلد data قرار دارد
+            if res and res.get("status") == "success":
+                data_list = res.get("data", [])
+                for item in data_list:
+                    slug = item.get("slug")
+                    price_toman = item.get("price") # قیمت به تومان
+                    change = item.get("dailyChangePercent", 0)
+                    
+                    if slug and price_toman is not None:
+                        market_info[slug] = {
+                            "price": float(price_toman),
+                            "change": float(change) if change else 0.0
+                        }
+            else:
+                logger.error(f"ArzDigital API Response failed or status not success: {res}")
+        except Exception as e:
+            logger.error(f"ArzDigital Fetch Error: {e}")
+    else:
+        logger.warning("ARZDIGITAL_API_KEY is not set in Render Environment Variables.")
 
     # 3. شاخص ترس و طمع
     try:
@@ -99,7 +101,7 @@ async def get_market_data():
         if fng and "data" in fng:
             market_info["fear_greed"] = fng["data"][0]
     except Exception as e: 
-        logger.warning(f"خطا در دریافت شاخص ترس: {e}")
+        logger.warning(f"F&G Fetch Error: {e}")
 
     return market_info
 
@@ -119,7 +121,7 @@ async def fetch_news():
                 
                 return {"id": guid, "text": f"📰 <b>{title}</b>\n\n{clean_news_text(desc)[:300]}...", "link": link}
     except Exception as e:
-        logger.warning(f"خطا در دریافت فید خبر: {e}")
+        logger.warning(f"News Fetch Error: {e}")
         return None
 
 async def send_report(bot: Bot):
@@ -129,25 +131,28 @@ async def send_report(bot: Bot):
 
     msg = "🪙 <b>نبض لحظه‌ای بازار</b>\n\n"
     
-    # بیت‌کوین
+    # نمایش قیمت‌های کریپتو
     if "BTCUSDT" in market:
         b = market["BTCUSDT"]
-        icon = "🟢" if b["change"] >= 0 else "🔴"
-        msg += f"💵 <b>بیت‌کوین (BTC):</b> <code>${b['price']:,.0f}</code> ({icon} <code>{b['change']}%</code>)\n"
+        msg += f"💵 <b>بیت‌کوین (BTC):</b> <code>${b['price']:,.0f}</code> (<code>{b['change']}%</code>)\n"
     
-    # اتریوم
     if "ETHUSDT" in market:
         e = market["ETHUSDT"]
-        icon_e = "🟢" if e["change"] >= 0 else "🔴"
-        msg += f"💎 <b>اتریوم (ETH):</b> <code>${e['price']:,.0f}</code> ({icon_e} <code>{e['change']}%</code>)\n"
+        msg += f"💎 <b>اتریوم (ETH):</b> <code>${e['price']:,.0f}</code> (<code>{e['change']}%</code>)\n"
 
-    # سکه و طلا (ایران) - ارزدیجیتال
+    # نمایش قیمت‌های ایران (ارزدیجیتال)
+    msg += "\n🇮🇷 <b>بازار طلا و ارز (تومان):</b>\n"
     if "emami-gold" in market:
         s = market["emami-gold"]
-        msg += f"💰 <b>سکه امامی:</b> <code>{s['price']:,.0f} تومان</code>\n"
+        msg += f"💰 <b>سکه امامی:</b> <code>{s['price']:,.0f}</code> (<code>{s['change']}%</code>)\n"
+    
     if "azadi-gold-half" in market:
         n = market["azadi-gold-half"]
-        msg += f"🌓 <b>نیم سکه:</b> <code>{n['price']:,.0f} تومان</code>\n"
+        msg += f"🌓 <b>نیم سکه:</b> <code>{n['price']:,.0f}</code> (<code>{n['change']}%</code>)\n"
+
+    if "united-states-dollar" in market:
+        d = market["united-states-dollar"]
+        msg += f"💵 <b>دلار آزاد:</b> <code>{d['price']:,.0f}</code> (<code>{d['change']}%</code>)\n"
 
     # ترس و طمع
     if "fear_greed" in market:
@@ -156,34 +161,33 @@ async def send_report(bot: Bot):
 
     msg += "━━━━━━━━━━━━━━\n"
 
-    # بخش خبر
+    # اخبار
     if news and news["id"] != last_sent_news_id:
         msg += f"{news['text']}\n"
-        if news["link"]: 
-            msg += f'🔗 <a href="{news["link"]}">Read full article</a>\n'
+        if news["link"]: msg += f'🔗 <a href="{news["link"]}">ادامه مطلب...</a>\n'
         last_sent_news_id = news["id"]
     else:
-        msg += "📰 <i>خبر جدیدی نیست؛ بازار به‌روز شد.</i>\n"
+        msg += "📰 <i>گزارش بازار به‌روزرسانی شد.</i>\n"
 
-    msg += "\n⏰ <i>به‌روزرسانی هر ۳۰ دقیقه</i>"
+    msg += "\n⏰ <i>به‌روزرسانی خودکار هر ۳۰ دقیقه</i>"
 
     try:
         await bot.send_message(chat_id=CHANNEL_ID, text=msg, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
-        logger.info("گزارش با موفقیت به کانال ارسال شد.")
+        logger.info("Report sent successfully.")
     except Exception as e: 
-        logger.error(f"ارسال تلگرام ناموفق: {e}")
+        logger.error(f"Telegram Send Error: {e}")
 
 async def main():
+    # وب‌سرور برای زنده نگه داشتن در Render
     app = web.Application()
-    app.router.add_get("/", lambda r: web.Response(text="Bot is running and healthy!"))
+    app.router.add_get("/", lambda r: web.Response(text="Bot is Live!"))
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-    logger.info(f"وب‌سرور روی پورت {PORT} روشن شد.")
 
     async with Bot(token=BOT_TOKEN) as bot:
-        await send_report(bot)
+        await send_report(bot) # ارسال اولین گزارش بلافاصله پس از اجرا
         sched = AsyncIOScheduler()
         sched.add_job(send_report, "interval", minutes=30, args=[bot])
         sched.start()
