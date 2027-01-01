@@ -37,10 +37,12 @@ def clean_news_text(raw_text: str) -> str:
     text = re.sub(r"\s+", " ", text).strip()
     return text
 
-async def get_json(url: str, params=None):
+async def get_json(url: str, params=None, headers=None):
     timeout = ClientTimeout(total=15)
-    headers = {"User-Agent": "Mozilla/5.0"}
-    async with ClientSession(timeout=timeout, headers=headers) as session:
+    req_headers = {"User-Agent": "Mozilla/5.0"}
+    if headers:
+        req_headers.update(headers)
+    async with ClientSession(timeout=timeout, headers=req_headers) as session:
         async with session.get(url, params=params) as response:
             if response.status == 200:
                 return await response.json(content_type=None)
@@ -63,16 +65,31 @@ async def get_market_data():
     except Exception as e: 
         logger.warning(f"خطا در دریافت بایننس: {e}")
 
-    # 2. دریافت قیمت طلا و سکه (ArzDigital API)
+    # 2. دریافت قیمت طلا و سکه از ارزدیجیتال (ArzDigital API)
     try:
         arz_url = "https://api.arzdigital.com/v1/prices"
         arz_params = {"slugs": "emami-gold,azadi-gold-half"}
+        # هدر اختیاری اگر نیاز به امنیت یا کلید خاصی داشته باشد (می‌توانید خالی بگذارید)
         arz_data = await get_json(arz_url, params=arz_params)
-        if arz_data and isinstance(arz_data, list):
-            for item in arz_data:
+        
+        if arz_data:
+            # بررسی ساختارهای مختلف احتمالی پاسخ JSON
+            items_list = []
+            if isinstance(arz_data, list):
+                items_list = arz_data
+            elif isinstance(arz_data, dict):
+                items_list = arz_data.get("data", arz_data.get("prices", []))
+                if not items_list and "slug" in arz_data:
+                    items_list = [arz_data]
+
+            for item in items_list:
                 slug = item.get("slug")
-                price_toman = item.get("price", 0)
-                market_info[slug] = {"price": price_toman}
+                price = item.get("price")
+                if slug and price is not None:
+                    try:
+                        market_info[slug] = {"price": float(price)}
+                    except ValueError:
+                        pass
     except Exception as e: 
         logger.warning(f"خطا در دریافت قیمت از ارزدیجیتال: {e}")
 
@@ -124,13 +141,13 @@ async def send_report(bot: Bot):
         icon_e = "🟢" if e["change"] >= 0 else "🔴"
         msg += f"💎 <b>اتریوم (ETH):</b> <code>${e['price']:,.0f}</code> ({icon_e} <code>{e['change']}%</code>)\n"
 
-    # سکه و طلا (ایران)
+    # سکه و طلا (ایران) - ارزدیجیتال
     if "emami-gold" in market:
         s = market["emami-gold"]
-        msg += f"💰 <b>سکه امامی:</b> <code>{s['price']:,.0} تومان</code>\n"
+        msg += f"💰 <b>سکه امامی:</b> <code>{s['price']:,.0f} تومان</code>\n"
     if "azadi-gold-half" in market:
         n = market["azadi-gold-half"]
-        msg += f"🌓 <b>نیم سکه:</b> <code>{n['price']:,.0} تومان</code>\n"
+        msg += f"🌓 <b>نیم سکه:</b> <code>{n['price']:,.0f} تومان</code>\n"
 
     # ترس و طمع
     if "fear_greed" in market:
@@ -139,7 +156,7 @@ async def send_report(bot: Bot):
 
     msg += "━━━━━━━━━━━━━━\n"
 
-    # بخش خبر (بدون خطای مترجم، ارسال متن روان انگلیسی با قابلیت تفکیک)
+    # بخش خبر
     if news and news["id"] != last_sent_news_id:
         msg += f"{news['text']}\n"
         if news["link"]: 
@@ -157,7 +174,6 @@ async def send_report(bot: Bot):
         logger.error(f"ارسال تلگرام ناموفق: {e}")
 
 async def main():
-    # راه‌اندازی وب‌سرور سبک aiohttp برای سازگاری با Render و جلوگیری از خطای پورت اسکن
     app = web.Application()
     app.router.add_get("/", lambda r: web.Response(text="Bot is running and healthy!"))
     runner = web.AppRunner(app)
@@ -167,14 +183,10 @@ async def main():
     logger.info(f"وب‌سرور روی پورت {PORT} روشن شد.")
 
     async with Bot(token=BOT_TOKEN) as bot:
-        # ارسال اولین گزارش تست به محض بالا آمدن
         await send_report(bot)
-        
-        # زمان‌بندی اجرای هر ۳۰ دقیقه
         sched = AsyncIOScheduler()
         sched.add_job(send_report, "interval", minutes=30, args=[bot])
         sched.start()
-        
         await asyncio.Event().wait()
 
 if __name__ == "__main__":
