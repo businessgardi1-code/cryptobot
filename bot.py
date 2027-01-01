@@ -26,7 +26,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
 PORT = int(os.getenv("PORT", "10000"))
 
-# ذخیره شناسه آخرین خبر ارسال‌شده برای جلوگیری از ارسال مجدد خبر تکراری
+# ذخیره شناسه آخرین خبر ارسال‌شده برای جلوگیری از تکرار
 last_sent_news_id = None
 
 
@@ -72,7 +72,9 @@ async def get_json(url: str, params=None):
 async def get_text(url: str) -> str:
     """دریافت فید خبری RSS."""
     timeout = ClientTimeout(total=20)
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CryptoReporter/3.0"}
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    }
 
     async with ClientSession(timeout=timeout, headers=headers) as session:
         async with session.get(url) as response:
@@ -121,7 +123,7 @@ async def get_market_data():
 
 
 def local_tag(tag: str) -> str:
-    """استخراج نام برچسب XML بدون فضای نام (namespace)."""
+    """استخراج نام برچسب XML بدون فضای نام."""
     return tag.split("}")[-1].lower()
 
 
@@ -144,10 +146,10 @@ async def translate_to_persian(text: str) -> str:
     return await asyncio.to_thread(translate)
 
 
-async def fetch_cryptopanic_news():
-    """دریافت آخرین خبر از فید عمومی CryptoPanic."""
+async def fetch_crypto_news():
+    """دریافت آخرین خبر از فید معتبر Cointelegraph."""
     try:
-        rss_text = await get_text("https://cryptopanic.com/news/rss/")
+        rss_text = await get_text("https://cointelegraph.com/rss")
         root = ET.fromstring(rss_text)
 
         item = None
@@ -177,7 +179,7 @@ async def fetch_cryptopanic_news():
             "link": link,
         }
     except Exception:
-        logger.exception("خطا در دریافت فید CryptoPanic.")
+        logger.exception("خطا در دریافت فید اخبار.")
         return None
 
 
@@ -189,7 +191,7 @@ async def send_combined_report(bot: Bot):
         return
 
     market_data = await get_market_data()
-    latest_news = await fetch_cryptopanic_news()
+    latest_news = await fetch_crypto_news()
 
     news_to_send = None
     # بررسی جدید بودن خبر
@@ -245,7 +247,7 @@ async def send_combined_report(bot: Bot):
         orig_esc = html.escape(news_to_send["original"])
         trans_esc = html.escape(news_to_send["translated"])
         message += (
-            "📰 <b>تازه‌ترین رویداد کریپتو (CryptoPanic):</b>\n"
+            "📰 <b>تازه‌ترین رویداد کریپتو (Cointelegraph):</b>\n"
             f"<blockquote>{orig_esc}</blockquote>\n\n"
             "🇮🇷 <b>ترجمهٔ فارسی:</b>\n"
             f"<blockquote>{trans_esc}</blockquote>\n"
